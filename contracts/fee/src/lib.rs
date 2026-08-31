@@ -20,17 +20,19 @@ use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, Vec};
 use crate::auth::require_admin;
 use crate::decay::calculate_fee_decay;
 use crate::escrow::{
-    collect_batch_to_escrow, collect_to_escrow, release_cycle_fees, rollover_cycle_fees,
+    collect_batch_to_escrow, collect_batch_to_escrow_with_config, collect_to_escrow,
+    collect_to_escrow_with_config, release_cycle_fees, rollover_cycle_fees,
 };
 use crate::events::{ConfigEvents, FeeEvents};
 use crate::reconciliation::reconcile;
 pub use crate::reconciliation::ReconciliationResult;
 use crate::storage::{
-    has_admin, read_admin, read_current_cycle, read_escrow_balance, read_fee_bps, read_last_active,
-    read_locked, read_max_fee, read_min_fee, read_pending_fees, read_token, read_total_batch_calls,
-    read_total_collected, read_total_released, read_treasury, write_admin, write_current_cycle,
-    write_fee_bps, write_last_active, write_locked, write_max_fee, write_min_fee, write_token,
-    write_treasury, FeeConfig, FeeStats, DEFAULT_FEE_BPS, DEFAULT_MAX_FEE, DEFAULT_MIN_FEE,
+    has_admin, read_admin, read_current_cycle, read_escrow_balance, read_fee_bps,
+    read_fee_config, read_last_active, read_locked, read_max_fee, read_min_fee,
+    read_pending_fees, read_token, read_total_batch_calls, read_total_collected,
+    read_total_released, read_treasury, write_admin, write_current_cycle, write_fee_bps,
+    write_last_active, write_locked, write_max_fee, write_min_fee, write_token, write_treasury,
+    FeeConfig, FeeStats, DEFAULT_FEE_BPS, DEFAULT_MAX_FEE, DEFAULT_MIN_FEE,
 };
 pub use crate::storage::{BatchFeeResult, DataKey, MAX_BATCH_SIZE, MAX_FEE_BPS};
 use crate::validation::{
@@ -122,16 +124,25 @@ impl FeeContract {
         payer.require_auth();
         validate_amount_positive_or_panic(&env, amount);
 
+        // ── Issue #982: single FeeConfig read ─────────────────────────────
+        // read_fee_config() loads the entire FeeConfig struct in one
+        // instance-storage operation.  Previously collect_to_escrow called
+        // read_min_fee + read_token + read_current_cycle — three separate
+        // reads of the same entry.  Using the cached config here and passing
+        // it to the _with_config variant eliminates those redundant reads.
+        let config = read_fee_config(&env);
+
         let last_active = read_last_active(&env, &payer);
         let current_time = env.ledger().timestamp();
         let decayed_amount = calculate_fee_decay(&env, amount, last_active, current_time);
 
-        let pending = collect_to_escrow(&env, &payer, decayed_amount);
+        // Use the cached config — no extra FeeConfig reads inside.
+        let pending = collect_to_escrow_with_config(&env, &payer, decayed_amount, &config);
 
         write_last_active(&env, &payer, current_time);
 
         FeeEvents::fee_collected(&env, &payer, amount);
-        FeeEvents::fee_escrowed(&env, &payer, decayed_amount, read_current_cycle(&env));
+        FeeEvents::fee_escrowed(&env, &payer, decayed_amount, config.current_cycle);
         pending
     }
 
@@ -147,6 +158,12 @@ impl FeeContract {
             panic_with_error!(&env, FeeContractError::BatchTooLarge);
         }
 
+        // ── Issue #982: single FeeConfig read ─────────────────────────────
+        // Batch calls previously called read_min_fee (once per item in the
+        // old impl) + read_token + read_current_cycle = O(N+2) reads.
+        // With the cached config all fields are derived from a single read.
+        let config = read_fee_config(&env);
+
         let last_active = read_last_active(&env, &payer);
         let current_time = env.ledger().timestamp();
 
@@ -160,7 +177,8 @@ impl FeeContract {
             decayed_amounts.push_back(calculate_fee_decay(&env, amount, last_active, current_time));
         }
 
-        let result = collect_batch_to_escrow(&env, &payer, &decayed_amounts);
+        // Use the cached config — no extra FeeConfig reads inside.
+        let result = collect_batch_to_escrow_with_config(&env, &payer, &decayed_amounts, &config);
 
         write_last_active(&env, &payer, current_time);
 

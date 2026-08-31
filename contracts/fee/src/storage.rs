@@ -87,6 +87,26 @@ fn read_config(env: &Env) -> FeeConfig {
         .expect("Contract not initialized")
 }
 
+/// Read the full `FeeConfig` in a single instance-storage operation.
+///
+/// Use this at the top of entrypoints that need multiple config fields
+/// (admin, token, min_fee, current_cycle, etc.) to avoid redundant reads:
+///
+/// ```rust,ignore
+/// let config = read_fee_config(env);
+/// // All fields available from the single read above:
+/// let min_fee = config.min_fee;
+/// let token   = config.token.clone();
+/// let cycle   = config.current_cycle;
+/// ```
+///
+/// Issue #982 — each additional `read_min_fee` / `read_token` / `read_current_cycle`
+/// call would re-read the same `FeeConfig` entry from instance storage, adding
+/// unnecessary instruction cost.
+pub fn read_fee_config(env: &Env) -> FeeConfig {
+    read_config(env)
+}
+
 fn write_config(env: &Env, config: &FeeConfig) {
     env.storage().instance().set(&DataKey::FeeConfig, config);
 }
