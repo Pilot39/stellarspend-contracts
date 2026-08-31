@@ -1,7 +1,28 @@
+/// Fee-manager contract entrypoints (issue #984).
+///
+/// `lib.rs` is now limited to:
+///   - Module declarations
+///   - The `FeeContractError` enum
+///   - The `#[contract]` / `#[contractimpl]` wiring
+///
+/// All business logic has been extracted into focused submodules:
+///   - `calc.rs`    — pure fee arithmetic (summing, clamping, previewing)
+///   - `admin.rs`   — admin-only config mutations (lock/unlock, set_fee_bps, …)
+///   - `escrow.rs`  — escrow collection and release
+///   - `decay.rs`   — time-based fee decay
+///   - `storage.rs` — consolidated storage layout (FeeConfig, FeeStats)
+///   - `auth.rs`    — admin authentication guard
+///   - `events.rs`  — event emission helpers
+///   - `validation.rs` — field-level input validation
+///   - `fee_validation.rs` — fee percentage bound validation
+///   - `reconciliation.rs` — fee reconciliation logic
+///   - `utils.rs`   — shared utilities
 #![no_std]
 
 extern crate alloc;
 
+pub mod admin;
+pub mod calc;
 mod auth;
 mod decay;
 mod escrow;
@@ -17,28 +38,28 @@ mod test;
 
 use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, Vec};
 
+use crate::admin::{
+    admin_lock, admin_reset_fee_config, admin_set_fee_bps, admin_set_max_fee, admin_set_min_fee,
+    admin_set_treasury, admin_unlock, require_unlocked, validate_init_params,
+};
 use crate::auth::require_admin;
+use crate::calc::preview_batch_fee_total;
 use crate::decay::calculate_fee_decay;
 use crate::escrow::{
-    collect_batch_to_escrow, collect_batch_to_escrow_with_config, collect_to_escrow,
-    collect_to_escrow_with_config, release_cycle_fees, rollover_cycle_fees,
+    collect_batch_to_escrow_with_config, collect_to_escrow_with_config, release_cycle_fees,
+    rollover_cycle_fees,
 };
-use crate::events::{ConfigEvents, FeeEvents};
+use crate::events::FeeEvents;
 use crate::reconciliation::reconcile;
 pub use crate::reconciliation::ReconciliationResult;
 use crate::storage::{
-    has_admin, read_admin, read_current_cycle, read_escrow_balance, read_fee_bps,
-    read_fee_config, read_last_active, read_locked, read_max_fee, read_min_fee,
-    read_pending_fees, read_token, read_total_batch_calls, read_total_collected,
-    read_total_released, read_treasury, write_admin, write_current_cycle, write_fee_bps,
-    write_last_active, write_locked, write_max_fee, write_min_fee, write_token, write_treasury,
-    FeeConfig, FeeStats, DEFAULT_FEE_BPS, DEFAULT_MAX_FEE, DEFAULT_MIN_FEE,
+    has_admin, read_current_cycle, read_escrow_balance, read_fee_bps, read_fee_config,
+    read_last_active, read_locked, read_max_fee, read_min_fee, read_pending_fees, read_token,
+    read_total_batch_calls, read_total_collected, read_total_released, read_treasury,
+    write_current_cycle, write_last_active, FeeConfig, FeeStats, DEFAULT_MAX_FEE, DEFAULT_MIN_FEE,
 };
 pub use crate::storage::{BatchFeeResult, DataKey, MAX_BATCH_SIZE, MAX_FEE_BPS};
-use crate::validation::{
-    validate_amount_positive_or_panic, validate_fee_bps_or_panic, validate_max_fee_or_panic,
-    validate_min_fee_or_panic,
-};
+use crate::validation::validate_amount_positive_or_panic;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -68,6 +89,9 @@ pub struct FeeContract;
 
 #[contractimpl]
 impl FeeContract {
+    // ── Initialization ─────────────────────────────────────────────────────
+
+    /// Full initialization with explicit parameters.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -79,13 +103,9 @@ impl FeeContract {
         if has_admin(&env) {
             panic!("Contract already initialized");
         }
-        if initial_cycle == 0 {
-            panic_with_error!(&env, FeeContractError::InvalidConfig);
-        }
-        validate_fee_percentage_bounds(&env, fee_bps);
+        // Delegate validation to admin module (issue #984).
+        validate_init_params(&env, fee_bps, initial_cycle);
 
-        // Storage optimization (#484): write FeeConfig once instead of 6
-        // separate storage operations.
         let config = FeeConfig {
             admin,
             token,
@@ -98,7 +118,6 @@ impl FeeContract {
         };
         env.storage().instance().set(&DataKey::FeeConfig, &config);
 
-        // Initialize stats.
         let stats = FeeStats {
             escrow_balance: 0,
             total_collected: 0,
@@ -108,37 +127,23 @@ impl FeeContract {
         env.storage().instance().set(&DataKey::FeeStats, &stats);
     }
 
-    /// Initializes the contract with default fee configuration:
-    /// - Fee: 3.00% (300 BPS)
-    /// - Initial Cycle: 1
-    ///
-    /// # Storage Optimization (#484)
-    /// Writes FeeConfig and FeeStats in 2 operations instead of 10+ separate
-    /// storage writes, reducing Soroban storage I/O overhead.
+    /// Convenience initializer with default fee (3%) and cycle 1.
     pub fn init(env: Env, admin: Address, token: Address, treasury: Address) {
         Self::initialize(env, admin, token, treasury, 300, 1);
     }
+
+    // ── Fee collection ─────────────────────────────────────────────────────
 
     pub fn collect_fee(env: Env, payer: Address, amount: i128) -> i128 {
         Self::require_initialized(&env);
         payer.require_auth();
         validate_amount_positive_or_panic(&env, amount);
 
-        // ── Issue #982: single FeeConfig read ─────────────────────────────
-        // read_fee_config() loads the entire FeeConfig struct in one
-        // instance-storage operation.  Previously collect_to_escrow called
-        // read_min_fee + read_token + read_current_cycle — three separate
-        // reads of the same entry.  Using the cached config here and passing
-        // it to the _with_config variant eliminates those redundant reads.
-        let config = read_fee_config(&env);
-
+        let config = read_fee_config(&env); // single read (#982)
         let last_active = read_last_active(&env, &payer);
         let current_time = env.ledger().timestamp();
         let decayed_amount = calculate_fee_decay(&env, amount, last_active, current_time);
-
-        // Use the cached config — no extra FeeConfig reads inside.
         let pending = collect_to_escrow_with_config(&env, &payer, decayed_amount, &config);
-
         write_last_active(&env, &payer, current_time);
 
         FeeEvents::fee_collected(&env, &payer, amount);
@@ -158,12 +163,7 @@ impl FeeContract {
             panic_with_error!(&env, FeeContractError::BatchTooLarge);
         }
 
-        // ── Issue #982: single FeeConfig read ─────────────────────────────
-        // Batch calls previously called read_min_fee (once per item in the
-        // old impl) + read_token + read_current_cycle = O(N+2) reads.
-        // With the cached config all fields are derived from a single read.
-        let config = read_fee_config(&env);
-
+        let config = read_fee_config(&env); // single read (#982)
         let last_active = read_last_active(&env, &payer);
         let current_time = env.ledger().timestamp();
 
@@ -177,21 +177,15 @@ impl FeeContract {
             decayed_amounts.push_back(calculate_fee_decay(&env, amount, last_active, current_time));
         }
 
-        // Use the cached config — no extra FeeConfig reads inside.
         let result = collect_batch_to_escrow_with_config(&env, &payer, &decayed_amounts, &config);
-
         write_last_active(&env, &payer, current_time);
 
         FeeEvents::fee_collected(&env, &payer, total_original_amount);
-        FeeEvents::fee_batched(
-            &env,
-            &payer,
-            result.total_amount,
-            result.batch_size,
-            result.cycle,
-        );
+        FeeEvents::fee_batched(&env, &payer, result.total_amount, result.batch_size, result.cycle);
         result
     }
+
+    // ── Activity ───────────────────────────────────────────────────────────
 
     pub fn update_activity(env: Env, user: Address) {
         Self::require_initialized(&env);
@@ -204,9 +198,10 @@ impl FeeContract {
         read_last_active(&env, &user)
     }
 
+    // ── Admin: cycle management ────────────────────────────────────────────
+
     pub fn release_fees(env: Env, _admin: Address, cycle: u64) -> i128 {
         require_admin(&env, &_admin);
-
         let released = release_cycle_fees(&env, cycle);
         FeeEvents::fee_released(&env, cycle, released, &read_treasury(&env));
         released
@@ -214,89 +209,51 @@ impl FeeContract {
 
     pub fn rollover_fees(env: Env, _admin: Address, next_cycle: u64) -> i128 {
         require_admin(&env, &_admin);
-
         let current_cycle = read_current_cycle(&env);
         if next_cycle <= current_cycle {
             panic_with_error!(&env, FeeContractError::InvalidCycle);
         }
-
         let rolled = rollover_cycle_fees(&env, current_cycle, next_cycle);
         write_current_cycle(&env, next_cycle);
         FeeEvents::fee_rolled(&env, current_cycle, next_cycle, rolled);
         rolled
     }
 
-    pub fn lock(env: Env, _admin: Address) {
-        require_admin(&env, &_admin);
+    // ── Admin: config mutations (delegated to admin.rs — issue #984) ───────
 
-        write_locked(&env, true);
-        FeeEvents::locked(&env);
+    pub fn lock(env: Env, _admin: Address) {
+        admin_lock(&env, &_admin);
     }
 
     pub fn unlock(env: Env, _admin: Address) {
-        require_admin(&env, &_admin);
-
-        write_locked(&env, false);
-        FeeEvents::unlocked(&env);
+        admin_unlock(&env, &_admin);
     }
 
     pub fn set_fee_bps(env: Env, _admin: Address, fee_bps: u32) {
-        require_admin(&env, &_admin);
-        Self::require_unlocked(&env);
-
-        validate_fee_percentage_bounds(&env, fee_bps);
-
-        write_fee_bps(&env, fee_bps);
-        FeeEvents::fee_bps_updated(&env, fee_bps);
+        admin_set_fee_bps(&env, &_admin, fee_bps);
     }
 
     pub fn set_treasury(env: Env, _admin: Address, treasury: Address) {
-        require_admin(&env, &_admin);
-        Self::require_unlocked(&env);
-
-        write_treasury(&env, &treasury);
-        FeeEvents::treasury_updated(&env, &treasury);
+        admin_set_treasury(&env, &_admin, &treasury);
     }
 
     pub fn set_min_fee(env: Env, _admin: Address, min_fee: i128) {
-        require_admin(&env, &_admin);
-        Self::require_unlocked(&env);
-
-        validate_min_fee_or_panic(&env, min_fee);
-
-        write_min_fee(&env, min_fee);
-        FeeEvents::min_fee_updated(&env, min_fee);
+        admin_set_min_fee(&env, &_admin, min_fee);
     }
 
     pub fn set_max_fee(env: Env, _admin: Address, max_fee: i128) {
-        require_admin(&env, &_admin);
-        Self::require_unlocked(&env);
-
-        let min_fee = read_min_fee(&env);
-        validate_max_fee_or_panic(&env, max_fee, min_fee);
-
-        write_max_fee(&env, max_fee);
+        admin_set_max_fee(&env, &_admin, max_fee);
     }
 
-    /// Resets fee configuration to default values. Admin-only.
-    /// Restores:
-    /// - fee_bps to DEFAULT_FEE_BPS (500 = 5%)
-    /// - min_fee to DEFAULT_MIN_FEE (0)
-    /// Emits a reset event with the restored default values.
     pub fn reset_fee_config(env: Env, admin: Address) {
-        admin.require_auth();
-        Self::require_admin(&env, &admin);
-        Self::require_unlocked(&env);
-
-        write_fee_bps(&env, DEFAULT_FEE_BPS);
-        write_min_fee(&env, DEFAULT_MIN_FEE);
-
-        ConfigEvents::fee_reset(&env, &admin);
+        admin_reset_fee_config(&env, &admin);
     }
+
+    // ── Read-only queries ──────────────────────────────────────────────────
 
     pub fn get_admin(env: Env) -> Address {
         Self::require_initialized(&env);
-        read_admin(&env)
+        crate::storage::read_admin(&env)
     }
 
     pub fn get_token(env: Env) -> Address {
@@ -336,8 +293,6 @@ impl FeeContract {
         read_escrow_balance(&env)
     }
 
-    /// Returns the current total fee balance stored in the contract.
-    /// This is an alias for get_escrow_balance() for clarity.
     pub fn get_fee_balance(env: Env) -> i128 {
         read_escrow_balance(&env)
     }
@@ -362,18 +317,16 @@ impl FeeContract {
         read_total_batch_calls(&env)
     }
 
+    // ── Pure calculation (delegated to calc.rs — issue #984) ──────────────
+
     pub fn preview_batch_fee(env: Env, _payer: Address, amounts: Vec<i128>) -> i128 {
-        let mut total: i128 = 0;
-        for amount in amounts.iter() {
-            total = total.checked_add(amount).unwrap_or(0);
-        }
-        total
+        preview_batch_fee_total(&amounts)
     }
 
+    // ── Private guards ─────────────────────────────────────────────────────
+
     fn require_unlocked(env: &Env) {
-        if read_locked(env) {
-            panic_with_error!(env, FeeContractError::Locked);
-        }
+        require_unlocked(env);
     }
 
     fn require_initialized(env: &Env) {
