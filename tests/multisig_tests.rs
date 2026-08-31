@@ -385,3 +385,279 @@ fn test_set_high_value_threshold_admin_only() {
     client.set_high_value_threshold(&admin, &100);
     client.set_high_value_threshold(&unauthorized, &200);
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Issue #983 — Threshold / quorum boundary and duplicate-signer coverage
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// The existing tests covered:
+//   • threshold above signer count → panic
+//   • threshold = 0 → panic
+//   • duplicate signers in the list → panic
+//   • basic set/get round-trip
+//
+// The following tests close the remaining gaps identified in #983:
+//   T1  zero signers (empty Vec)  → must panic
+//   T2  single signer, threshold 1 → works and executes at threshold
+//   T3  threshold == exact signer count → accepted, executes only at N approvals
+//   T4  threshold > signer count (boundary: N+1) → panic
+//   T5  two duplicate signers among many → panic
+//   T6  all signers identical → panic
+//   T7  exact-threshold execution does not fire before the final approval
+//   T8  over-threshold attempt after execution → panic (AlreadyExecuted)
+//   T9  set_signers with threshold == 1 out of 5 → executes on first approval
+//   T10 replacing signers and threshold after a pending tx has been created
+//       does not affect the pending tx's execution count requirement
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+/// Configure N distinct signers all requiring threshold `t`.
+fn signers_n(env: &Env, client: &TransactionsContractClient, admin: &Address, n: u32, t: u32) -> alloc::vec::Vec<Address> {
+    let mut v: Vec<Address> = Vec::new(env);
+    let mut out = alloc::vec::Vec::new();
+    for _ in 0..n {
+        let s = Address::generate(env);
+        v.push_back(s.clone());
+        out.push(s);
+    }
+    client.set_signers(admin, &v, &t);
+    client.set_high_value_threshold(admin, &1); // every tx is high-value
+    out
+}
+
+extern crate alloc;
+
+// T1 — zero signers (empty Vec) must be rejected
+#[test]
+#[should_panic]
+fn test_threshold_t1_zero_signers_rejected() {
+    let (env, admin, client) = setup_test_contract();
+    let empty: Vec<Address> = Vec::new(&env);
+    // threshold=1 with 0 signers must panic with InvalidThreshold
+    client.set_signers(&admin, &empty, &1);
+}
+
+// T2 — single signer with threshold 1: valid config, high-value tx executes
+//       after exactly one approval
+#[test]
+fn test_threshold_t2_single_signer_threshold_one() {
+    let (env, admin, client) = setup_test_contract();
+    let only = Address::generate(&env);
+    let mut v: Vec<Address> = Vec::new(&env);
+    v.push_back(only.clone());
+    client.set_signers(&admin, &v, &1);
+    client.set_high_value_threshold(&admin, &1);
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.set_balance(&admin, &from, &1_000);
+
+    let tx_id = client
+        .submit_transaction(&from, &to, &500, &symbol_short!("pay"), &None)
+        .expect("expected pending tx");
+
+    // one approval = threshold reached → should execute
+    client.approve(&tx_id, &only);
+
+    let pending = client.get_pending_tx(&tx_id).expect("missing tx");
+    assert!(pending.executed, "tx must be executed after the sole signer approves");
+    assert_eq!(client.get_balance(&from), 500);
+    assert_eq!(client.get_balance(&to), 500);
+}
+
+// T3 — threshold exactly equals signer count (N-of-N):
+//       tx executes only when ALL signers have approved
+#[test]
+fn test_threshold_t3_exact_threshold_n_of_n() {
+    let (env, admin, client) = setup_test_contract();
+    let signers = signers_n(&env, &client, &admin, 3, 3); // 3-of-3
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.set_balance(&admin, &from, &900);
+
+    let tx_id = client
+        .submit_transaction(&from, &to, &900, &symbol_short!("pay"), &None)
+        .expect("expected pending tx");
+
+    // first two approvals must NOT execute
+    client.approve(&tx_id, &signers[0]);
+    assert!(!client.get_pending_tx(&tx_id).unwrap().executed, "must not execute after 1/3");
+
+    client.approve(&tx_id, &signers[1]);
+    assert!(!client.get_pending_tx(&tx_id).unwrap().executed, "must not execute after 2/3");
+
+    // third approval reaches threshold → execute
+    client.approve(&tx_id, &signers[2]);
+    assert!(client.get_pending_tx(&tx_id).unwrap().executed, "must execute after 3/3");
+    assert_eq!(client.get_balance(&from), 0);
+    assert_eq!(client.get_balance(&to), 900);
+}
+
+// T4 — threshold = N + 1 (one more than signer count) must be rejected
+#[test]
+#[should_panic]
+fn test_threshold_t4_threshold_above_count_boundary() {
+    let (env, admin, client) = setup_test_contract();
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let mut v: Vec<Address> = Vec::new(&env);
+    v.push_back(s1);
+    v.push_back(s2);
+    // threshold 3 with 2 signers → InvalidThreshold
+    client.set_signers(&admin, &v, &3);
+}
+
+// T5 — two duplicates among a larger list must be rejected
+#[test]
+#[should_panic]
+fn test_threshold_t5_two_duplicates_among_many_rejected() {
+    let (env, admin, client) = setup_test_contract();
+    let dup = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    let mut v: Vec<Address> = Vec::new(&env);
+    v.push_back(dup.clone());
+    v.push_back(s2);
+    v.push_back(s3);
+    v.push_back(dup); // duplicate dup → must panic DuplicateSigner
+    client.set_signers(&admin, &v, &2);
+}
+
+// T6 — all signers identical must be rejected
+#[test]
+#[should_panic]
+fn test_threshold_t6_all_signers_identical_rejected() {
+    let (env, admin, client) = setup_test_contract();
+    let same = Address::generate(&env);
+    let mut v: Vec<Address> = Vec::new(&env);
+    v.push_back(same.clone());
+    v.push_back(same.clone());
+    v.push_back(same.clone());
+    client.set_signers(&admin, &v, &2);
+}
+
+// T7 — exact-threshold execution: confirm the tx is NOT executed before the
+//       final approval (boundary between N-1 and N approvals)
+#[test]
+fn test_threshold_t7_exact_threshold_not_fired_before_last_approval() {
+    let (env, admin, client) = setup_test_contract();
+    let signers = signers_n(&env, &client, &admin, 4, 3); // 3-of-4
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.set_balance(&admin, &from, &500);
+
+    let tx_id = client
+        .submit_transaction(&from, &to, &500, &symbol_short!("pay"), &None)
+        .expect("expected pending tx");
+
+    // 0 approvals
+    assert!(!client.get_pending_tx(&tx_id).unwrap().executed);
+    // 1 approval
+    client.approve(&tx_id, &signers[0]);
+    assert!(!client.get_pending_tx(&tx_id).unwrap().executed, "must not fire after 1/3");
+    // 2 approvals (N-1, one before threshold)
+    client.approve(&tx_id, &signers[1]);
+    assert!(!client.get_pending_tx(&tx_id).unwrap().executed, "must not fire after 2/3");
+    // 3rd approval = threshold
+    client.approve(&tx_id, &signers[2]);
+    assert!(client.get_pending_tx(&tx_id).unwrap().executed, "must fire after 3/3");
+}
+
+// T8 — attempting to approve an already-executed tx must panic (AlreadyExecuted)
+#[test]
+#[should_panic]
+fn test_threshold_t8_approve_already_executed_tx_panics() {
+    let (env, admin, client) = setup_test_contract();
+    let signers = signers_n(&env, &client, &admin, 3, 2); // 2-of-3
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.set_balance(&admin, &from, &1_000);
+
+    let tx_id = client
+        .submit_transaction(&from, &to, &1_000, &symbol_short!("pay"), &None)
+        .expect("expected pending tx");
+
+    // approve up to threshold (executes)
+    client.approve(&tx_id, &signers[0]);
+    client.approve(&tx_id, &signers[1]);
+
+    // extra approval after execution must panic
+    client.approve(&tx_id, &signers[2]);
+}
+
+// T9 — threshold 1-of-5: first signer to approve triggers execution immediately
+#[test]
+fn test_threshold_t9_threshold_one_of_five_executes_on_first_approval() {
+    let (env, admin, client) = setup_test_contract();
+    let signers = signers_n(&env, &client, &admin, 5, 1); // 1-of-5
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.set_balance(&admin, &from, &2_000);
+
+    let tx_id = client
+        .submit_transaction(&from, &to, &2_000, &symbol_short!("pay"), &None)
+        .expect("expected pending tx");
+
+    // Any single signer (pick the last one to make it non-trivial) executes immediately
+    client.approve(&tx_id, &signers[4]);
+
+    let pending = client.get_pending_tx(&tx_id).expect("missing tx");
+    assert!(pending.executed, "1-of-5: single approval must execute");
+    assert_eq!(client.get_balance(&to), 2_000);
+}
+
+// T10 — changing signers after a pending tx is submitted does not retroactively
+//        satisfy or invalidate approval counts for that tx
+#[test]
+fn test_threshold_t10_signer_change_does_not_retroactively_affect_pending_tx() {
+    let (env, admin, client) = setup_test_contract();
+
+    // Initial config: 2-of-3
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let s3 = Address::generate(&env);
+    let mut v: Vec<Address> = Vec::new(&env);
+    v.push_back(s1.clone());
+    v.push_back(s2.clone());
+    v.push_back(s3.clone());
+    client.set_signers(&admin, &v, &2);
+    client.set_high_value_threshold(&admin, &1);
+
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.set_balance(&admin, &from, &1_000);
+
+    let tx_id = client
+        .submit_transaction(&from, &to, &1_000, &symbol_short!("pay"), &None)
+        .expect("expected pending tx");
+
+    // One approval recorded before the signer change
+    client.approve(&tx_id, &s1);
+    assert_eq!(client.get_approval_count(&tx_id), 1);
+    assert!(!client.get_pending_tx(&tx_id).unwrap().executed);
+
+    // Admin reconfigures to 3-of-3 — this changes what future txs require,
+    // but the existing pending tx still carries its own stored approval count.
+    let s4 = Address::generate(&env);
+    let mut v2: Vec<Address> = Vec::new(&env);
+    v2.push_back(s2.clone());
+    v2.push_back(s3.clone());
+    v2.push_back(s4.clone());
+    client.set_signers(&admin, &v2, &3);
+
+    // The pending tx's approval count did not change.
+    assert_eq!(
+        client.get_approval_count(&tx_id),
+        1,
+        "approval count must be unchanged after signer reconfiguration"
+    );
+    // The tx was not retroactively executed.
+    assert!(
+        !client.get_pending_tx(&tx_id).unwrap().executed,
+        "pending tx must not be auto-executed by a signer config change"
+    );
+}
