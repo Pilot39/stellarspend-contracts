@@ -849,8 +849,138 @@ fn test_release_escrow_already_reversed() {
 }
 
 // ============================================
-// Admin Tests
+// Checks-Effects-Interactions (CEI) Reentrancy Guard Tests — issue #981
 // ============================================
+
+/// Verifies that a released escrow cannot be released a second time.
+///
+/// In a reentrancy scenario a malicious token contract would attempt to call
+/// `release_escrow` again from within the `transfer` callback.  After the CEI
+/// fix the status is already `Released` before the external call, so the
+/// re-entrant call is rejected by the `Active` status check.
+#[test]
+#[should_panic]
+fn test_release_escrow_reentrancy_guard_double_release_rejected() {
+    let (env, admin, _token, _token_client, token_admin, client) = setup_test_env();
+
+    let depositor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let escrow_id = create_test_escrow(
+        &env,
+        &client,
+        &token_admin,
+        &depositor,
+        &recipient,
+        10_000_000,
+        20000,
+    );
+
+    // First release — should succeed.
+    client.release_escrow(&admin, &escrow_id);
+
+    // Second release on the same escrow — must panic because status is now
+    // `Released`, not `Active`.  This is the state a re-entrant call would
+    // encounter after the CEI fix.
+    client.release_escrow(&admin, &escrow_id);
+}
+
+/// Verifies that state is `Released` immediately after the call returns,
+/// confirming the effect was applied before (or atomically with) the transfer.
+#[test]
+fn test_release_escrow_state_updated_before_transfer_cei() {
+    let (env, admin, _token, token_client, token_admin, client) = setup_test_env();
+
+    let depositor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let amount: i128 = 5_000_000;
+
+    let escrow_id = create_test_escrow(
+        &env,
+        &client,
+        &token_admin,
+        &depositor,
+        &recipient,
+        amount,
+        20000,
+    );
+
+    // Record recipient balance before release.
+    let balance_before = token_client.balance(&recipient);
+
+    client.release_escrow(&admin, &escrow_id);
+
+    // State is `Released` — the effect was applied.
+    let escrow = client.get_escrow(&escrow_id).unwrap();
+    assert_eq!(
+        escrow.status,
+        EscrowStatus::Released,
+        "escrow status must be Released after release_escrow"
+    );
+
+    // Transfer did happen — recipient received the funds.
+    let balance_after = token_client.balance(&recipient);
+    assert_eq!(
+        balance_after - balance_before,
+        amount,
+        "recipient must receive the full escrow amount"
+    );
+}
+
+/// Verifies that a reversed escrow cannot subsequently be released —
+/// another re-entry protection path.
+#[test]
+#[should_panic]
+fn test_release_escrow_after_reversal_rejected_cei() {
+    let (env, admin, _token, _token_client, token_admin, client) = setup_test_env();
+
+    let depositor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let escrow_id = create_test_escrow(
+        &env,
+        &client,
+        &token_admin,
+        &depositor,
+        &recipient,
+        10_000_000,
+        20000,
+    );
+
+    // Reverse the escrow first.
+    let mut requests: Vec<ReversalRequest> = Vec::new(&env);
+    requests.push_back(ReversalRequest { escrow_id });
+    client.batch_reverse_escrows(&admin, &requests);
+
+    // Attempting to release a reversed escrow must panic — the status check
+    // (part of the CEI guard) rejects non-Active escrows.
+    client.release_escrow(&admin, &escrow_id);
+}
+
+/// Verifies that the arbiter can trigger a release and the CEI ordering holds.
+#[test]
+fn test_release_escrow_by_arbiter_cei() {
+    let (env, admin, _token, token_client, token_admin, client) = setup_test_env();
+
+    let depositor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let amount: i128 = 8_000_000;
+
+    // Mint and create escrow with an arbiter.
+    token_admin.mint(&depositor, &amount);
+    let escrow_id =
+        client.create_escrow(&depositor, &recipient, &Some(arbiter.clone()), &amount, &20000);
+
+    let balance_before = token_client.balance(&recipient);
+
+    // Arbiter releases — CEI must still hold (state first, transfer second).
+    client.release_escrow(&arbiter, &escrow_id);
+
+    let escrow = client.get_escrow(&escrow_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::Released);
+    assert_eq!(token_client.balance(&recipient) - balance_before, amount);
+}
 
 #[test]
 fn test_set_admin() {

@@ -497,7 +497,20 @@ impl EscrowContract {
 
     /// Releases an escrow to the recipient.
     ///
-    /// Can only be called by admin or depositor.
+    /// Can only be called by admin, depositor, or arbiter.
+    ///
+    /// # Checks-Effects-Interactions (issue #981)
+    ///
+    /// State is updated to `Released` *before* the external token transfer so
+    /// that any re-entrant call (e.g. a malicious token contract that calls
+    /// back into `release_escrow` on its `transfer` hook) will find the escrow
+    /// already marked `Released` and be rejected by the status check.
+    ///
+    /// Guard order:
+    ///   1. Auth check (caller must be admin / depositor / arbiter)
+    ///   2. Status check (must be `Active`)
+    ///   3. State update → `Released`          ← **effect before interaction**
+    ///   4. External token transfer             ← **interaction last**
     pub fn release_escrow(env: Env, caller: Address, escrow_id: u64) {
         caller.require_auth();
 
@@ -513,25 +526,38 @@ impl EscrowContract {
             .get(&DataKey::Escrow(escrow_id))
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::EscrowNotFound));
 
-        // Check authorization: admin, depositor or arbiter
+        // ── CHECKS ─────────────────────────────────────────────────────────
+
+        // Check authorization: admin, depositor, or arbiter.
         let is_admin = caller == admin;
         let is_depositor = caller == escrow.depositor;
-        let is_arbiter = if let Some(arb) = &escrow.arbiter {
-            caller == *arb
-        } else {
-            false
-        };
+        let is_arbiter = escrow
+            .arbiter
+            .as_ref()
+            .map(|arb| caller == *arb)
+            .unwrap_or(false);
 
         if !is_admin && !is_depositor && !is_arbiter {
             panic_with_error!(&env, EscrowError::Unauthorized);
         }
 
-        // Check escrow is active
+        // Escrow must be Active — rejects already-released/reversed re-entry.
         if escrow.status != EscrowStatus::Active {
             panic_with_error!(&env, EscrowError::Unauthorized);
         }
 
-        // Transfer funds to recipient
+        // ── EFFECTS ────────────────────────────────────────────────────────
+        // Update state BEFORE the external call to prevent reentrancy.
+
+        let mut updated_escrow = escrow.clone();
+        updated_escrow.status = EscrowStatus::Released;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Escrow(escrow_id), &updated_escrow);
+
+        // ── INTERACTIONS ───────────────────────────────────────────────────
+        // External token transfer is the last operation.
+
         let token_client = token::Client::new(&env, &escrow.token);
         token_client.transfer(
             &env.current_contract_address(),
@@ -539,14 +565,7 @@ impl EscrowContract {
             &escrow.amount,
         );
 
-        // Update escrow status
-        let mut updated_escrow = escrow.clone();
-        updated_escrow.status = EscrowStatus::Released;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(escrow_id), &updated_escrow);
-
-        // Emit event
+        // Emit event.
         EscrowEvents::escrow_released(&env, escrow_id, &escrow.recipient, escrow.amount);
     }
 
